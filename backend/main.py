@@ -22,6 +22,9 @@ import uvicorn
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("filament_server")
 
+# 产品版本：每次对外可见的功能/界面变更都必须同步递增（见 tools/bump_version.py）
+APP_RELEASE = "1.4.0"
+
 # ----------------- 0. 路径定位与运行时环境 -----------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -207,8 +210,8 @@ for sql in [
 
 # ----------------- 3. FastAPI 初始化与静态资源托管 -----------------
 app = FastAPI(
-    title="拓竹耗材与打印机管理系统 - Windows 服务端", 
-    version="3.1.0",
+    title="丝衡 SiGuan · 耗材与打印机管理系统",
+    version=APP_RELEASE,
     docs_url="/api/docs",
     redoc_url=None
 )
@@ -245,7 +248,15 @@ def read_index():
         idx_path = os.path.join(FRONTEND_DIR, "index.html")
         if os.path.exists(idx_path):
             return FileResponse(idx_path)
-    return {"status": "success", "message": "拓竹耗材管理服务端 (Windows SQLite v3.1.0) 运行正常"}
+    return {"status": "success", "name": "丝衡 SiGuan", "version": APP_RELEASE,
+            "message": f"丝衡 SiGuan Linux 后端 v{APP_RELEASE} 运行正常"}
+
+
+@app.get("/api/version", tags=["系统"])
+def app_version():
+    """公开版本号，供网页/客户端显示与检查更新。"""
+    return {"status": "success", "name": "丝衡 SiGuan", "version": APP_RELEASE,
+            "product": "linux-backend"}
 
 @app.get("/robots.txt", include_in_schema=False)
 def robots():
@@ -291,7 +302,7 @@ class FilamentCreate(BaseModel):
     material: str
     color_name: str
     color_hex: str = "#000000"
-    surface_effect: str = "标准"
+    surface_effect: Optional[str] = "标准"
     diameter_mm: float = 1.75
     nfc_uid: Optional[str] = None
     initial_weight_g: float = 1000.0
@@ -300,6 +311,27 @@ class FilamentCreate(BaseModel):
     price: float = 0.0
     purchase_url: Optional[str] = None
     remarks: Optional[str] = None
+
+class FilamentUpdate(BaseModel):
+    """耗材档案更新（PUT /api/filaments/{id}）。
+
+    所有字段可选：只更新请求里出现的键。存量建议走 adjust-weight，
+    以便留下 UsageRecord 历史；这里保留 current_weight_g 仅为兼容旧客户端。
+    """
+    brand: Optional[str] = None
+    material: Optional[str] = None
+    color_name: Optional[str] = None
+    color_hex: Optional[str] = None
+    surface_effect: Optional[str] = None
+    diameter_mm: Optional[float] = None
+    nfc_uid: Optional[str] = None
+    initial_weight_g: Optional[float] = None
+    current_weight_g: Optional[float] = None
+    spool_weight_g: Optional[float] = None
+    price: Optional[float] = None
+    purchase_url: Optional[str] = None
+    remarks: Optional[str] = None
+
 
 class FilamentUrlUpdate(BaseModel):
     purchase_url: str
@@ -320,13 +352,15 @@ class FilamentOut(BaseModel):
     material: str
     color_name: str
     color_hex: str
-    surface_effect: str = "标准"
+    surface_effect: Optional[str] = "标准"
     diameter_mm: float = 1.75
     nfc_uid: Optional[str]
     initial_weight_g: float
     current_weight_g: float
+    spool_weight_g: Optional[float] = 250.0
     price: float
     purchase_url: Optional[str] = None
+    remarks: Optional[str] = None
     created_at: datetime.datetime
 
 class UsageRecordOut(BaseModel):
@@ -565,15 +599,6 @@ def create_script_api_key(key_data: APIKeyCreate, current_user: User = Depends(g
     db.add(new_api_key); db.commit(); db.refresh(new_api_key)
     return new_api_key
 
-@app.put("/api/ingest/script-filaments/{filament_id}", response_model=FilamentOut, tags=["自动采集接入"])
-def update_filament_for_script(filament_id: int, f: FilamentCreate, user: User = Depends(verify_script_api_key), db: Session = Depends(get_db)):
-    filament = db.query(Filament).filter(Filament.id == filament_id, Filament.user_id == user.id).first()
-    if not filament: raise HTTPException(status_code=404, detail="耗材不存在")
-    for key, value in f.model_dump(exclude_unset=True).items():
-        setattr(filament, key, value)
-    db.commit(); db.refresh(filament)
-    return filament
-
 @app.post("/api/filaments", response_model=FilamentOut, tags=["耗材台账"])
 def create_filament(f: FilamentCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     filament = Filament(**f.model_dump(), user_id=user.id)
@@ -584,16 +609,56 @@ def create_filament(f: FilamentCreate, user: User = Depends(get_current_user), d
 def list_filaments(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return db.query(Filament).filter(Filament.user_id == user.id).all()
 
+
+@app.put("/api/filaments/{filament_id}", response_model=FilamentOut, tags=["耗材台账"])
+def update_filament(filament_id: int, data: FilamentUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """按字段更新耗材档案（网页/客户端编辑功能）。"""
+    filament = db.query(Filament).filter(Filament.id == filament_id, Filament.user_id == user.id).first()
+    if not filament:
+        raise HTTPException(status_code=404, detail="耗材不存在")
+    patch = data.model_dump(exclude_unset=True)
+    for key, value in patch.items():
+        setattr(filament, key, value)
+    db.commit()
+    db.refresh(filament)
+    return filament
+
+
+@app.delete("/api/filaments/{filament_id}", tags=["耗材台账"])
+def delete_filament(filament_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """删除耗材及其历史流水（与 script-report-delete 行为一致）。"""
+    filament = db.query(Filament).filter(Filament.id == filament_id, Filament.user_id == user.id).first()
+    if not filament:
+        raise HTTPException(status_code=404, detail="耗材不存在")
+    db.query(UsageRecord).filter(UsageRecord.filament_id == filament_id).delete()
+    db.delete(filament)
+    db.commit()
+    return {"status": "success", "message": "删除成功"}
+
+
+@app.put("/api/ingest/script-filaments/{filament_id}", response_model=FilamentOut, tags=["自动采集接入"])
+def update_filament_for_script(filament_id: int, data: FilamentUpdate, user: User = Depends(verify_script_api_key), db: Session = Depends(get_db)):
+    """脚本/客户端 API Key 方式的档案更新。"""
+    filament = db.query(Filament).filter(Filament.id == filament_id, Filament.user_id == user.id).first()
+    if not filament:
+        raise HTTPException(status_code=404, detail="耗材不存在")
+    patch = data.model_dump(exclude_unset=True)
+    for key, value in patch.items():
+        setattr(filament, key, value)
+    db.commit()
+    db.refresh(filament)
+    return filament
+
 @app.get("/api/ingest/script-filaments", tags=["自动采集接入"])
 def get_filaments_for_script(user: User = Depends(verify_script_api_key), db: Session = Depends(get_db)):
     filaments = db.query(Filament).filter(Filament.user_id == user.id).all()
     return [
         {
             "id": f.id, "brand": f.brand, "material": f.material, "color_name": f.color_name,
-            "color_hex": f.color_hex, "surface_effect": getattr(f, "surface_effect", "标准"),
-            "diameter_mm": getattr(f, "diameter_mm", 1.75),
+            "color_hex": f.color_hex, "surface_effect": f.surface_effect or "标准", "diameter_mm": f.diameter_mm or 1.75,
             "initial_weight_g": f.initial_weight_g, "current_weight_g": f.current_weight_g,
-            "price": f.price, "purchase_url": f.purchase_url
+            "spool_weight_g": f.spool_weight_g, "price": f.price, "purchase_url": f.purchase_url,
+            "remarks": f.remarks
         }
         for f in filaments
     ]
